@@ -8,14 +8,14 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use opensovd_client::Client;
-use opensovd_models::{Response, discovery::Entities};
+use opensovd_models::discovery::Entities;
 use rmcp::{
     Json, RoleServer, ServerHandler, ServiceExt,
     handler::server::{router::prompt::PromptRouter, tool::ToolRouter},
     model::{
         ErrorData as McpError, GetPromptResult, Implementation, ListResourcesResult,
         PaginatedRequestParams, PromptMessage, ReadResourceRequestParams, ReadResourceResponse,
-        ReadResourceResult, Resource, ResourceContents, Role, ServerCapabilities, ServerInfo,
+        ReadResourceResult, Resource, ResourceContents, Role, ServerCapabilities, ServerConfig,
     },
     prompt, prompt_handler, prompt_router,
     service::RequestContext,
@@ -26,7 +26,7 @@ const TARGET: &str = "srv";
 
 const TOPOLOGY_URI: &str = "sovd://topology";
 
-#[allow(clippy::needless_pass_by_value)]
+#[expect(clippy::needless_pass_by_value)]
 fn internal(e: impl ToString) -> McpError {
     McpError::internal_error(e.to_string(), None)
 }
@@ -41,7 +41,7 @@ struct McpServer {
 #[tool_router]
 impl McpServer {
     #[tool(description = "List all SOVD components")]
-    async fn list_components(&self) -> Result<Json<Response<Entities>>, McpError> {
+    async fn list_components(&self) -> Result<Json<Entities>, McpError> {
         let response = self
             .client
             .list_components()
@@ -53,7 +53,7 @@ impl McpServer {
     }
 
     #[tool(description = "List all SOVD areas")]
-    async fn list_areas(&self) -> Result<Json<Response<Entities>>, McpError> {
+    async fn list_areas(&self) -> Result<Json<Entities>, McpError> {
         let response = self
             .client
             .list_areas()
@@ -65,7 +65,7 @@ impl McpServer {
     }
 
     #[tool(description = "List all SOVD apps")]
-    async fn list_apps(&self) -> Result<Json<Response<Entities>>, McpError> {
+    async fn list_apps(&self) -> Result<Json<Entities>, McpError> {
         let response = self
             .client
             .list_apps()
@@ -108,8 +108,9 @@ impl McpServer {
 
 #[tool_handler(router = self.tool_router)]
 #[prompt_handler(router = self.prompt_router)]
+#[expect(clippy::unused_async_trait_impl)]
 impl ServerHandler for McpServer {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         let capabilities = ServerCapabilities::builder()
             .enable_tools()
             .enable_resources()
@@ -117,7 +118,7 @@ impl ServerHandler for McpServer {
             .build();
         let server_info = Implementation::new("opensovd-mcp", env!("VERSION"))
             .with_description(env!("CARGO_PKG_DESCRIPTION"));
-        ServerInfo::new(capabilities)
+        ServerConfig::new(capabilities)
             .with_server_info(server_info)
             .with_instructions(
                 "OpenSOVD MCP server for vehicle diagnostics. \
@@ -165,9 +166,9 @@ impl ServerHandler for McpServer {
         let _ = writeln!(
             text,
             "## Components ({count})\n",
-            count = components.data.items.len()
+            count = components.items.len()
         );
-        for component in &components.data.items {
+        for component in &components.items {
             let _ = writeln!(
                 text,
                 "- {name} (id: {id})",
@@ -176,17 +177,13 @@ impl ServerHandler for McpServer {
             );
         }
 
-        let _ = writeln!(
-            text,
-            "\n## Areas ({count})\n",
-            count = areas.data.items.len()
-        );
-        for area in &areas.data.items {
+        let _ = writeln!(text, "\n## Areas ({count})\n", count = areas.items.len());
+        for area in &areas.items {
             let _ = writeln!(text, "- {name} (id: {id})", name = area.name, id = area.id);
         }
 
-        let _ = writeln!(text, "\n## Apps ({count})\n", count = apps.data.items.len());
-        for app in &apps.data.items {
+        let _ = writeln!(text, "\n## Apps ({count})\n", count = apps.items.len());
+        for app in &apps.items {
             let _ = writeln!(text, "- {name} (id: {id})", name = app.name, id = app.id);
         }
 
@@ -195,11 +192,11 @@ impl ServerHandler for McpServer {
 }
 
 #[tokio::main(flavor = "current_thread")]
-#[allow(clippy::print_stderr)]
+#[expect(clippy::print_stderr)]
 async fn main() -> ExitCode {
     let cli = cli::Cli::parse();
 
-    if let Err(e) = libcli::init_tracing("info", Some(&cli.log)) {
+    if let Err(e) = libcli::init_tracing("info,cli=debug", Some(&cli.log)) {
         eprintln!("Failed to initialize tracing: {e}");
         return ExitCode::FAILURE;
     }
@@ -216,12 +213,14 @@ async fn serve(url: &str) -> anyhow::Result<()> {
     tracing::info!(
         target: TARGET,
         version = %env!("VERSION"),
-        channel = %env!("RELEASE_CHANNEL"),
         sha1 = %env!("COMMIT_SHA"),
         build_date = %env!("BUILD_DATE"),
         "{}", cli::ABOUT
     );
-    let client = Client::connect(url)?;
+    let client = Client::builder()
+        .base_uri(url)?
+        .layer(opensovd_extra::trace::client_layer())
+        .build()?;
     let service = McpServer::new(client)
         .serve(rmcp::transport::stdio())
         .await?;
@@ -300,14 +299,18 @@ mod tests {
 
     #[tokio::test]
     async fn read_topology_resource() -> TestResult {
-        let components = serde_json::to_string(&opensovd_models::Items {
+        let components = serde_json::to_string(&Entities {
             items: vec![entity("components", "ecu1", "Engine ECU")],
+            schema: None,
         })?;
-        let areas = serde_json::to_string(&opensovd_models::Items {
+        let areas = serde_json::to_string(&Entities {
             items: vec![entity("areas", "powertrain", "Powertrain")],
+            schema: None,
         })?;
-        let apps =
-            serde_json::to_string(&opensovd_models::Items::<EntityReference> { items: vec![] })?;
+        let apps = serde_json::to_string(&Entities {
+            items: vec![],
+            schema: None,
+        })?;
 
         let mut builder = mock_http_connector::Connector::builder();
         builder
@@ -425,10 +428,8 @@ mod tests {
 
     #[tokio::test]
     async fn list_components_returns_json() -> TestResult {
-        let components = serde_json::to_string(&opensovd_models::Response {
-            data: opensovd_models::Items {
-                items: vec![entity("components", "ecu1", "Engine ECU")],
-            },
+        let components = serde_json::to_string(&Entities {
+            items: vec![entity("components", "ecu1", "Engine ECU")],
             schema: Some(serde_json::json!({"type": "object"})),
         })?;
 
@@ -461,10 +462,8 @@ mod tests {
 
     #[tokio::test]
     async fn list_areas_returns_json() -> TestResult {
-        let areas = serde_json::to_string(&opensovd_models::Response {
-            data: opensovd_models::Items {
-                items: vec![entity("areas", "powertrain", "Powertrain")],
-            },
+        let areas = serde_json::to_string(&Entities {
+            items: vec![entity("areas", "powertrain", "Powertrain")],
             schema: Some(serde_json::json!({"type": "object"})),
         })?;
 
@@ -497,10 +496,8 @@ mod tests {
 
     #[tokio::test]
     async fn list_apps_returns_json() -> TestResult {
-        let apps = serde_json::to_string(&opensovd_models::Response {
-            data: opensovd_models::Items {
-                items: vec![entity("apps", "diag_app", "Diagnostic App")],
-            },
+        let apps = serde_json::to_string(&Entities {
+            items: vec![entity("apps", "diag_app", "Diagnostic App")],
             schema: Some(serde_json::json!({"type": "object"})),
         })?;
 

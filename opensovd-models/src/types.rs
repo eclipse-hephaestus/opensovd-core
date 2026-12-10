@@ -23,13 +23,35 @@ impl From<String> for JsonPointer {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct SupportedTags(pub Vec<String>);
+pub type DateTime = jiff::Timestamp;
 
-impl From<Vec<String>> for SupportedTags {
-    fn from(v: Vec<String>) -> Self {
-        Self(v)
+impl From<&serde_path_to_error::Error<serde_json::Error>> for JsonPointer {
+    /// Points at the element where deserialization failed, or at the field
+    /// itself if it is missing.
+    fn from(error: &serde_path_to_error::Error<serde_json::Error>) -> Self {
+        use serde_path_to_error::Segment;
+
+        let mut pointer = String::new();
+        let mut push = |token: &str| {
+            pointer.push('/');
+            pointer.push_str(&token.replace('~', "~0").replace('/', "~1"));
+        };
+        for segment in error.path() {
+            match segment {
+                Segment::Seq { index } => push(&index.to_string()),
+                Segment::Map { key } => push(key),
+                Segment::Enum { variant } => push(variant),
+                Segment::Unknown => {}
+            }
+        }
+        let message = error.inner().to_string();
+        if let Some(field) = message
+            .strip_prefix("missing field `")
+            .and_then(|rest| rest.split('`').next())
+        {
+            push(field);
+        }
+        Self(pointer)
     }
 }
 
@@ -37,7 +59,7 @@ impl From<Vec<String>> for SupportedTags {
 mod schema {
     use schemars::{JsonSchema, Schema, SchemaGenerator};
 
-    use super::{JsonPointer, SupportedTags, UriReference};
+    use super::{JsonPointer, UriReference};
 
     impl JsonSchema for UriReference {
         fn schema_name() -> std::borrow::Cow<'static, str> {
@@ -64,25 +86,9 @@ mod schema {
             })
         }
     }
-
-    impl JsonSchema for SupportedTags {
-        fn schema_name() -> std::borrow::Cow<'static, str> {
-            "SupportedTags".into()
-        }
-
-        fn json_schema(_gen: &mut SchemaGenerator) -> Schema {
-            schemars::json_schema!({
-                "type": "array",
-                "items": {
-                    "type": "string"
-                }
-            })
-        }
-    }
 }
 
 #[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -98,10 +104,63 @@ mod tests {
         let ptr: JsonPointer = s.into();
         assert_eq!(ptr.0, "/data/0");
     }
+
+    #[test]
+    fn date_time_is_written_in_utc_without_trailing_zeros() {
+        let date_time: DateTime =
+            serde_json::from_value(serde_json::json!("2026-10-07T10:00:00.500+02:00")).unwrap();
+        assert_eq!(
+            serde_json::to_value(date_time).unwrap(),
+            serde_json::json!("2026-10-07T08:00:00.5Z")
+        );
+    }
+
+    fn pointer_of<T: serde::de::DeserializeOwned + std::fmt::Debug>(json: &str) -> String {
+        let deserializer = &mut serde_json::Deserializer::from_str(json);
+        let error = serde_path_to_error::deserialize::<_, T>(deserializer).unwrap_err();
+        JsonPointer::from(&error).0
+    }
+
+    #[test]
+    fn json_pointer_from_path_error() {
+        #[derive(Debug, Deserialize)]
+        #[expect(dead_code)]
+        struct Inner {
+            level: u8,
+        }
+        #[derive(Debug, Deserialize)]
+        #[expect(dead_code)]
+        enum Mode {
+            Manual { level: u8 },
+        }
+        #[derive(Debug, Deserialize)]
+        #[expect(dead_code)]
+        struct Outer {
+            data: Vec<Inner>,
+            mode: Option<Mode>,
+            #[serde(rename = "a/b~c")]
+            escaped: Option<u8>,
+        }
+
+        assert_eq!(
+            pointer_of::<Outer>(r#"{"data": [{"level": "x"}]}"#),
+            "/data/0/level"
+        );
+        assert_eq!(pointer_of::<Outer>(r#"{"data": [{}]}"#), "/data/0/level");
+        assert_eq!(pointer_of::<Outer>(r"{}"), "/data");
+        assert_eq!(
+            pointer_of::<Outer>(r#"{"data": [], "a/b~c": "x"}"#),
+            "/a~1b~0c"
+        );
+        assert_eq!(
+            pointer_of::<Outer>(r#"{"data": [], "mode": {"Manual": {"level": "x"}}}"#),
+            "/mode/Manual/level"
+        );
+        assert_eq!(pointer_of::<Outer>("[]"), "");
+    }
 }
 
 #[cfg(all(test, feature = "jsonschema"))]
-#[cfg_attr(coverage_nightly, coverage(off))]
 mod schema_tests {
     use super::*;
 

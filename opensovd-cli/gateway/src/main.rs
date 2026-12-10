@@ -4,20 +4,17 @@
 //! OpenSOVD Gateway server binary.
 
 mod cli;
-mod cors;
-mod serve_dir;
 
 use std::process::ExitCode;
+use std::time::Duration;
 
-use anyhow::Context;
-use base64::Engine;
 use clap::Parser;
 use opensovd_core::Topology;
-use opensovd_extra::{JwtAlgorithm, JwtAuthenticator, RegorusAuthorizer};
 #[cfg(feature = "mock")]
 use opensovd_mocks::create_mock_topology;
-use opensovd_server::{AllowAll, Authenticator, Authorizer, NoAuth, Server};
+use opensovd_server::Server;
 use serde::Serialize;
+use tokio::sync::oneshot;
 
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "jsonschema", derive(schemars::JsonSchema))]
@@ -30,6 +27,8 @@ struct OpenSovdInfo {
 
 const TARGET: &str = "gw";
 
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
 const VENDOR_INFO: OpenSovdInfo = OpenSovdInfo {
     version: env!("VERSION"),
     sha1: env!("COMMIT_SHA"),
@@ -37,17 +36,16 @@ const VENDOR_INFO: OpenSovdInfo = OpenSovdInfo {
     name: "OpenSOVD",
 };
 
-#[tokio::main(flavor = "current_thread")]
-#[allow(clippy::print_stderr)]
-async fn main() -> ExitCode {
+#[expect(clippy::print_stderr)]
+fn main() -> ExitCode {
     let cli = cli::Cli::parse();
 
-    if let Err(e) = libcli::init_tracing("gw=info,srv=info,tower_http=debug,axum=trace", None) {
+    if let Err(e) = libcli::init_tracing("warn,gw=info,srv=info,mdns=info,tower_http=debug", None) {
         eprintln!("Failed to initialize tracing: {e}");
         return ExitCode::FAILURE;
     }
 
-    if let Err(e) = run(cli).await {
+    if let Err(e) = block_on(run(cli)) {
         eprintln!("Error: {e:?}");
         return ExitCode::FAILURE;
     }
@@ -55,199 +53,115 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-async fn run(mut cli: cli::Cli) -> anyhow::Result<()> {
+fn block_on(future: impl Future<Output = anyhow::Result<()>>) -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(future);
+    // Blocking tasks still running, such as a stuck file read, do not delay the exit.
+    runtime.shutdown_background();
+    result
+}
+
+async fn run(cli: cli::Cli) -> anyhow::Result<()> {
     tracing::info!(
         target: TARGET,
         version = %VENDOR_INFO.version,
-        channel = %env!("RELEASE_CHANNEL"),
         sha1 = %VENDOR_INFO.sha1,
         build_date = %VENDOR_INFO.build_date,
         "{}", cli::ABOUT);
-    let jwt_key = cli.auth.jwt_key.take();
+    let args = &cli.server;
 
-    if let Some(key) = jwt_key {
-        let authenticator = create_jwt_authenticator(&key, &mut cli.auth)?;
-
-        if cli.auth.policy.is_empty() {
-            serve(cli, authenticator, AllowAll).await
-        } else {
-            let authorizer = create_rego_authorizer(&mut cli.auth)?;
-            serve(cli, authenticator, authorizer).await
-        }
-    } else {
-        serve(cli, NoAuth, AllowAll).await
+    let mut builder = Server::builder();
+    if let Some(auth) = args.auth()? {
+        builder = builder.auth(auth);
     }
-}
+    #[cfg(feature = "tls")]
+    if let Some(tls) = args.tls()? {
+        builder = builder.tls(tls);
+    }
 
-fn create_jwt_authenticator(
-    secret: &str,
-    auth: &mut cli::AuthArgs,
-) -> anyhow::Result<JwtAuthenticator> {
-    let algo: JwtAlgorithm = auth
-        .jwt_algo
-        .parse()
-        .map_err(|e: String| anyhow::anyhow!(e))
-        .with_context(|| format!("invalid --auth-jwt-algo {:?}", auth.jwt_algo))?;
-    let key = base64::engine::general_purpose::STANDARD
-        .decode(secret)
-        .context("--auth-jwt-secret must be base64-encoded")?;
-    let issuer = std::mem::take(&mut auth.jwt_issuer);
-
-    tracing::info!(target: TARGET, %algo, %issuer, "JWT authentication enabled");
-    Ok(JwtAuthenticator::new(algo, &key, &issuer))
-}
-
-fn create_rego_authorizer(auth: &mut cli::AuthArgs) -> anyhow::Result<RegorusAuthorizer> {
-    let policies = std::mem::take(&mut auth.policy);
-    let policy_data = std::mem::take(&mut auth.policy_data);
-
-    let authorizer = RegorusAuthorizer::from_paths(&policies, &policy_data)
-        .map_err(anyhow::Error::from_boxed)
-        .context("failed to load Rego authorization policies")?;
-    tracing::info!(target: TARGET, count = policies.len(), "Rego policy authorization enabled");
-    Ok(authorizer)
-}
-
-async fn serve<Authn, Authz>(
-    cli: cli::Cli,
-    authenticator: Authn,
-    authorizer: Authz,
-) -> anyhow::Result<()>
-where
-    Authn: Authenticator,
-    Authz: Authorizer<Authn::Identity>,
-{
-    let uri: http::Uri = cli
-        .url
-        .parse()
-        .with_context(|| format!("invalid --url {:?}", cli.url))?;
-    let authority = uri
-        .authority()
-        .ok_or_else(|| {
-            anyhow::anyhow!("--url must include host:port (e.g., http://localhost:7690/sovd)")
-        })?
-        .as_str();
-
-    let mut builder = Server::builder()
-        .authenticator(authenticator)
-        .authorizer(authorizer);
-
-    builder = configure_listener(builder, &cli, authority).await?;
+    let listener = args.listen().await?;
+    #[cfg(feature = "mdns")]
+    let mdns = args.mdns(&listener)?;
+    builder = builder.listener(listener);
     builder = configure_topology(builder, &cli).await;
 
-    #[cfg(feature = "tls")]
-    {
-        if let Some(tls_config) = cli.tls.build()? {
-            tracing::info!(target: TARGET, "TLS enabled");
-            builder = builder.tls(tls_config);
-        }
-    }
-
-    let cors = cors::create_cors_layer(
-        &cli.cors.origins,
-        &cli.cors.methods,
-        &cli.cors.headers,
-        cli.cors.credentials,
-        cli.cors.max_age,
-    )
-    .map_err(|e| {
-        use clap::CommandFactory;
-        cli::Cli::command()
-            .error(clap::error::ErrorKind::ValueValidation, e)
-            .exit()
-    })?;
+    let cors = args.cors();
     if cors.is_some() {
         tracing::info!(target: TARGET, "CORS enabled");
     }
 
-    if let Some(ref serve_dir_arg) = cli.serve_dir {
-        let (path, dir) = serve_dir_arg.split_once(':').ok_or_else(|| {
-            anyhow::anyhow!("--serve-dir format: PATH:DIRECTORY (e.g., /ui:./webui/dist)")
-        })?;
-        let svc = serve_dir::create_serve_dir(dir);
-        builder = builder.service(path, svc);
-        tracing::info!(target: TARGET, path = %path, dir = %dir, "Serving static files");
+    if let Some((path, dir)) = args.serve_dir()? {
+        builder = builder.service(path, dir);
     }
 
+    #[cfg(feature = "mdns")]
+    let (announcer_tx, announcer_rx) = oneshot::channel::<Option<opensovd_extra::MdnsAnnouncer>>();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    builder = builder.shutdown(async move {
+        let _ = shutdown_rx.await;
+        #[cfg(feature = "mdns")]
+        if let Ok(Some(announcer)) = announcer_rx.await {
+            announcer.shutdown().await;
+        }
+    });
+
     let server = builder
-        .layer(libcli::trace::trace_layer())
+        .layer(opensovd_extra::trace::server_layer())
         .layer(tower::util::option_layer(cors))
-        .base_uri(uri)?
+        .base_uri(args.url().clone())?
         .vendor_info(VENDOR_INFO)
         .build()?;
 
-    notify_readiness();
-    server.serve().await?;
+    #[cfg(feature = "mdns")]
+    {
+        use anyhow::Context;
+
+        let announcer = match mdns {
+            Some(mdns) => Some(
+                mdns.announce()
+                    .await
+                    .context("failed to announce via mDNS")?,
+            ),
+            None => None,
+        };
+        let _ = announcer_tx.send(announcer);
+    }
+
+    libcli::notify_ready();
+    shutdown_on_signal(server.serve(), shutdown_tx).await?;
     tracing::info!(target: TARGET, "Shutdown complete");
 
     Ok(())
 }
 
-#[cfg(unix)]
-async fn configure_listener<Vendor, Authn, Authz, Layer>(
-    builder: opensovd_server::ServerBuilder<Vendor, Authn, Authz, Layer>,
-    cli: &cli::Cli,
-    authority: &str,
-) -> anyhow::Result<opensovd_server::ServerBuilder<Vendor, Authn, Authz, Layer>> {
-    #[cfg(target_os = "linux")]
-    if let Some(fd) = sd_notify::listen_fds()?.next() {
-        use std::os::fd::FromRawFd;
-        // SAFETY: fd is valid and owned, provided by systemd socket activation
-        #[allow(unsafe_code)]
-        let std_listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
-        std_listener.set_nonblocking(true)?;
-        let listener = tokio::net::TcpListener::from_std(std_listener)?;
-        return Ok(builder.listener(listener));
+/// Runs `serving` until a shutdown signal. Open connections then have
+/// `SHUTDOWN_GRACE`, or until another signal, to finish.
+async fn shutdown_on_signal(
+    serving: impl Future<Output = std::io::Result<()>>,
+    shutdown: oneshot::Sender<()>,
+) -> std::io::Result<()> {
+    tokio::pin!(serving);
+    tokio::select! {
+        result = &mut serving => return result,
+        () = libcli::shutdown_signal() => {}
     }
-
-    if let Some(ref socket_path) = cli.unix_socket {
-        use tokio::net::UnixListener;
-
-        #[cfg(target_os = "linux")]
-        let listener = if let Some(name) = socket_path.strip_prefix('@') {
-            use std::os::linux::net::SocketAddrExt;
-            let addr =
-                std::os::unix::net::SocketAddr::from_abstract_name(name).with_context(|| {
-                    format!("invalid abstract socket name in --unix-socket {socket_path}")
-                })?;
-            let std_listener = std::os::unix::net::UnixListener::bind_addr(&addr)
-                .with_context(|| format!("failed to bind abstract unix socket {socket_path}"))?;
-            std_listener.set_nonblocking(true)?;
-            UnixListener::from_std(std_listener)?
-        } else {
-            UnixListener::bind(socket_path)
-                .with_context(|| format!("failed to bind unix socket {socket_path}"))?
-        };
-
-        #[cfg(not(target_os = "linux"))]
-        let listener = UnixListener::bind(socket_path)
-            .with_context(|| format!("failed to bind unix socket {socket_path}"))?;
-
-        return Ok(builder.listener(listener));
-    }
-
-    let listener = tokio::net::TcpListener::bind(authority)
-        .await
-        .with_context(|| format!("failed to bind {authority}"))?;
-    Ok(builder.listener(listener))
+    let _ = shutdown.send(());
+    let reason = tokio::select! {
+        result = &mut serving => return result,
+        () = libcli::shutdown_signal() => "second signal",
+        () = tokio::time::sleep(SHUTDOWN_GRACE) => "grace period ended",
+    };
+    tracing::warn!(target: TARGET, reason, "Shutdown forced");
+    Ok(())
 }
 
-#[cfg(not(unix))]
-async fn configure_listener<Vendor, Authn, Authz, Layer>(
-    builder: opensovd_server::ServerBuilder<Vendor, Authn, Authz, Layer>,
-    _cli: &cli::Cli,
-    authority: &str,
-) -> anyhow::Result<opensovd_server::ServerBuilder<Vendor, Authn, Authz, Layer>> {
-    let listener = tokio::net::TcpListener::bind(authority)
-        .await
-        .with_context(|| format!("failed to bind {authority}"))?;
-    Ok(builder.listener(listener))
-}
-
-async fn configure_topology<Vendor, Authn, Authz, Layer>(
-    builder: opensovd_server::ServerBuilder<Vendor, Authn, Authz, Layer>,
+#[cfg_attr(not(feature = "mock"), expect(clippy::unused_async))]
+async fn configure_topology<Vendor, Layer>(
+    builder: opensovd_server::ServerBuilder<Vendor, Layer>,
     cli: &cli::Cli,
-) -> opensovd_server::ServerBuilder<Vendor, Authn, Authz, Layer> {
+) -> opensovd_server::ServerBuilder<Vendor, Layer> {
     #[cfg(feature = "mock")]
     let topology = if cli.mock {
         tracing::info!(target: TARGET, "Mock topology enabled");
@@ -257,14 +171,10 @@ async fn configure_topology<Vendor, Authn, Authz, Layer>(
     };
 
     #[cfg(not(feature = "mock"))]
-    let topology = Topology::default();
+    let topology = {
+        let _ = cli;
+        Topology::default()
+    };
 
     builder.topology(topology)
-}
-
-fn notify_readiness() {
-    #[cfg(target_os = "linux")]
-    if let Err(e) = sd_notify::notify(&[sd_notify::NotifyState::Ready]) {
-        tracing::warn!(target: TARGET, error = %e, "Failed to notify systemd readiness");
-    }
 }

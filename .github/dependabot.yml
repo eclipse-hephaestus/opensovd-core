@@ -4,7 +4,9 @@
 version: 2
 updates:
   - package-ecosystem: github-actions
-    directory: /
+    directories:
+      - /
+      - /.github/actions/*
     schedule:
       interval: monthly
     groups:
@@ -16,6 +18,8 @@ updates:
           - patch
     commit-message:
       prefix: "chore(deps)"
+    cooldown:
+      default-days: 7
 
   - package-ecosystem: uv
     directory: /
@@ -30,6 +34,8 @@ updates:
           - patch
     commit-message:
       prefix: "chore(deps)"
+    cooldown:
+      default-days: 7
 
   - package-ecosystem: cargo
     directory: /
@@ -44,9 +50,38 @@ updates:
           - patch
     commit-message:
       prefix: "chore(deps)"
+    cooldown:
+      default-days: 7
+
+  - package-ecosystem: rust-toolchain
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore(deps)"
+    cooldown:
+      default-days: 7
+
+  - package-ecosystem: npm
+    directory: /.devcontainer
+    schedule:
+      interval: monthly
+    groups:
+      npm:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+    commit-message:
+      prefix: "chore(deps)"
+    cooldown:
+      default-days: 7
 
   - package-ecosystem: docker
-    directory: /docker
+    directories:
+      - /docker
+      - /.devcontainer
     schedule:
       interval: monthly
     groups:
@@ -58,3 +93,5 @@ updates:
           - patch
     commit-message:
       prefix: "chore(deps)"
+    cooldown:
+      default-days: 7

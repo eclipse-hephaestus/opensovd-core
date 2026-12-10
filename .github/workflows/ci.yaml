@@ -12,14 +12,18 @@ on:
     - cron: '0 2 * * *' # 02:00 UTC daily
   workflow_dispatch:
 
+permissions: {}
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_WARNINGS: deny
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
   RUST_BACKTRACE: 1
-  RUN: nix develop --command
 
 jobs:
   prepare:
@@ -32,11 +36,12 @@ jobs:
       channel: ${{ steps.check.outputs.channel }}
       sha: ${{ steps.check.outputs.sha }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v')
         with:
           fetch-depth: 0
           fetch-tags: true
+          persist-credentials: false
 
       - id: check
         env:
@@ -77,17 +82,8 @@ jobs:
             echo "sha=${SHA::7}"
           } >> "$GITHUB_OUTPUT"
 
-  git-lint:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    permissions:
-      pull-requests: read
-    steps:
-      - uses: amannn/action-semantic-pull-request@v6
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
   build:
+    name: build (${{ matrix.binary }}, ${{ matrix.target.triple }}${{ matrix.target.coverage && ', coverage' || '' }})
     needs: prepare
     if: needs.prepare.outputs.should_run == 'true'
     timeout-minutes: 30
@@ -96,71 +92,153 @@ jobs:
     env:
       OPENSOVD_CHANNEL: ${{ needs.prepare.outputs.channel }}
       OPENSOVD_COMMIT_SHA: ${{ needs.prepare.outputs.sha }}
-      # The flake covers everything but windows, which keeps rustup.
-      RUN: ${{ matrix.nix && 'nix develop --command' || '' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, profile: release-small, tests: [unittest, pytest], nix: true}
-          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, profile: release-small, tests: [unittest], nix: true}
-          - {os: windows-2025-vs2026, target: x86_64-pc-windows-msvc, profile: release-small, tests: [unittest]}
-          - {os: macos-15, target: aarch64-apple-darwin, profile: release-small, tests: [unittest], nix: true}
-    runs-on: ${{ matrix.os }}
+    # Git Bash on Windows, so the bash tasks run the same on every runner.
     defaults:
       run:
         shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        binary: [gateway, mcp]
+        target:
+          - {triple: x86_64-unknown-linux-gnu, os: ubuntu-24.04, tests: [unit, integration], container: true}
+          - {triple: x86_64-unknown-linux-gnu, os: ubuntu-24.04, tests: [unit, integration], coverage: true}
+          - {triple: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm, tests: [unit], container: true}
+          - {triple: x86_64-pc-windows-msvc, os: windows-2025-vs2026, tests: [unit]}
+          - {triple: aarch64-apple-darwin, os: macos-15, tests: [unit]}
+    runs-on: ${{ matrix.target.os }}
     steps:
-      - uses: actions/checkout@v7
-
-      - if: matrix.nix
-        uses: ./.github/actions/nix-setup
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          cargo-cache: 'true'
-
-      - if: ${{ !matrix.nix }}
-        uses: actions-rust-lang/setup-rust-toolchain@v1
+          persist-credentials: false
+      - uses: $/.github/actions/mise
+      - if: needs.prepare.outputs.channel == 'dev'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 # zizmor: ignore[cache-poisoning]
         with:
-          target: ${{ matrix.target }}
-          cache-shared-key: ci
+          key: ${{ matrix.binary }}${{ matrix.target.coverage && '-coverage' || '' }}
+          workspaces: ${{ matrix.target.coverage && '. -> target/coverage' || '. -> target' }}
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - run: $RUN cargo build --locked --profile ${{ matrix.profile }} --target ${{ matrix.target }}
+      # A coverage job builds and tests instrumented in one task; the others
+      # build the release binary and test it stage by stage.
+      - if: ${{ !matrix.target.coverage }}
+        env:
+          CARGO_BUILD_TARGET: ${{ matrix.target.triple }}
+        run: mise run build ${{ matrix.binary }}
 
-      - if: contains(matrix.tests, 'unittest')
-        run: $RUN cargo test --locked --all-features
+      - if: ${{ !matrix.target.coverage && contains(matrix.target.tests, 'unit') }}
+        run: mise run test:unit ${{ matrix.binary }}
 
-      - if: contains(matrix.tests, 'pytest')
-        name: opensovd-e2e plugin self-tests
-        run: $RUN uv run --locked pytest opensovd-e2e/tests
+      - if: contains(matrix.target.tests, 'integration')
+        name: Allow unprivileged user namespaces for the network namespace tests
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      - if: contains(matrix.tests, 'pytest')
+      - if: ${{ !matrix.target.coverage && contains(matrix.target.tests, 'integration') }}
+        env:
+          CARGO_BUILD_TARGET: ${{ matrix.target.triple }}
+        run: mise run test:integration ${{ matrix.binary }}
+
+      - if: matrix.target.coverage
+        run: mise run coverage ${{ matrix.binary }} --tests ${{ join(matrix.target.tests, ',') }}
+
+      - if: matrix.target.container
+        env:
+          CARGO_BUILD_TARGET: ${{ matrix.target.triple }}
+        run: mise run container ${{ matrix.binary }}
+
+      - if: ${{ !matrix.target.coverage }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: opensovd-${{ matrix.binary }}-${{ matrix.target.triple }}
+          path: target/${{ matrix.target.triple }}/release-small/opensovd-${{ matrix.binary }}${{ runner.os == 'Windows' && '.exe' || '' }}
+
+      # The coverage job merges these into one report for all binaries.
+      - if: matrix.target.coverage
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-data-${{ matrix.binary }}-${{ matrix.target.triple }}
+          path: target/coverage-data/${{ matrix.binary }}-${{ matrix.target.triple }}.tar.gz
+
+      # The docker job builds each binary's multi-arch image from these.
+      - if: matrix.target.container && needs.prepare.outputs.release != 'none'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-opensovd-${{ matrix.binary }}-${{ matrix.target.triple }}
+          path: target/${{ matrix.target.triple }}/release-small/opensovd-${{ matrix.binary }}
+
+      # Every stage writes its report under target/reports/<binary>/<triple>/<stage>.
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reports-${{ matrix.binary }}-${{ matrix.target.triple }}${{ matrix.target.coverage && '-coverage' || '' }}
+          path: target/reports/
+          if-no-files-found: ignore
+
+      - if: matrix.target.coverage
+        env:
+          REPORT: target/reports/${{ matrix.binary }}/${{ matrix.target.triple }}/coverage
+        run: cat "$REPORT/detail.md" >> "$GITHUB_STEP_SUMMARY"
+
+  coverage:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.should_run == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/mise
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-data-*
+          path: target/coverage-data
+          merge-multiple: true
+
+      - run: mise run coverage --merge
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reports-all-x86_64-unknown-linux-gnu-coverage
+          path: target/reports/
+
+      - run: cat target/reports/all/x86_64-unknown-linux-gnu/coverage/detail.md >> "$GITHUB_STEP_SUMMARY"
+
+  # The only job with a PR write token, so it checks out and runs nothing from
+  # the PR. Forks get a read-only token and are skipped.
+  coverage-comment:
+    needs: [build, coverage]
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: reports-*-coverage
+          path: reports
+          merge-multiple: true
+
+      # Post or update a sticky comment per report, identified by the marker
+      # on its first line.
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
         run: |
-          $RUN uv run --locked pytest tests/ \
-            --opensovd-target=${{ matrix.target }} \
-            --opensovd-profile=${{ matrix.profile }} \
-            --html=pytest-report.html \
-            --self-contained-html \
-            --metadata "Branch" "${{ github.ref_name }}" \
-            --metadata "Repository" "${{ github.repository }}" \
-            --metadata "Run ID" "${{ github.run_id }}" \
-            --metadata "Commit" "${{ github.sha }}" \
-            --metadata "Coverage_URL" "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/coverage/"
-
-      - if: contains(matrix.tests, 'pytest')
-        uses: actions/upload-artifact@v7
-        with:
-          name: pytest-report
-          path: pytest-report.html
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: opensovd-gateway-${{ matrix.target }}
-          path: target/${{ matrix.target }}/${{ matrix.profile }}/opensovd-gateway${{ runner.os == 'Windows' && '.exe' || '' }}
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: opensovd-mcp-${{ matrix.target }}
-          path: target/${{ matrix.target }}/${{ matrix.profile }}/opensovd-mcp${{ runner.os == 'Windows' && '.exe' || '' }}
+          for summary in reports/*/*/coverage/summary.md; do
+            jq -Rs '{body: .}' "$summary" > comment.json
+            marker=$(head -n1 "$summary")
+            id=$(gh api --paginate "repos/${REPO}/issues/${PR}/comments" \
+              | jq -r --arg marker "$marker" '.[] | select(.body | startswith($marker)) | .id' | head -n1)
+            if [ -n "$id" ]; then
+              gh api --method PATCH "repos/${REPO}/issues/comments/${id}" --input comment.json >/dev/null
+            else
+              gh api --method POST "repos/${REPO}/issues/${PR}/comments" --input comment.json >/dev/null
+            fi
+          done
 
   licenses:
     needs: prepare
@@ -168,14 +246,12 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-    env:
-      RUN: nix develop .#lint --command
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/nix-setup
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          shell: '.#lint'
-      - run: $RUN cargo deny check licenses sources
+          persist-credentials: false
+      - uses: $/.github/actions/mise
+      - run: mise run licenses
 
   advisories:
     needs: prepare
@@ -183,14 +259,12 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-    env:
-      RUN: nix develop .#lint --command
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/nix-setup
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          shell: '.#lint'
-      - run: $RUN cargo deny check advisories
+          persist-credentials: false
+      - uses: $/.github/actions/mise
+      - run: mise run advisories
 
   lint:
     needs: prepare
@@ -198,137 +272,82 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-    env:
-      RUN: nix develop .#lint --command
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: ./.github/actions/nix-setup
+          persist-credentials: false
+      - uses: $/.github/actions/mise
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 # zizmor: ignore[cache-poisoning]
         with:
-          cargo-cache: 'true'
-          shell: '.#lint'
-      - run: $RUN uv sync --locked
-      # Cache prek hooks
-      - uses: actions/cache@v6
-        with:
-          path: ~/.cache/prek
-          key: prek-${{ runner.os }}-${{ hashFiles('nix/git-hooks.nix', 'nix/dev/flake.lock', 'flake.lock') }}
-          restore-keys: |
-            prek-${{ runner.os }}-
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - run: $RUN prek run --all-files --show-diff-on-failure
+      - run: mise run lint
 
-      # This only evaluates, so it is cheap enough to cover every system from
-      # here rather than once per build leg.
-      - run: nix flake check --all-systems
+      - run: mise run lint:secrets
 
-      - name: Validate commit subjects (Conventional Commits)
-        if: github.event_name == 'pull_request'
+      - name: Allow unprivileged user namespaces for the network namespace tests
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - run: mise run test:self
+
+      - run: mise run test:benches
+
+      - if: github.event_name == 'pull_request'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          fail=0
-          for sha in $(git rev-list "$BASE_SHA..$HEAD_SHA"); do
-            git log -1 --format=%B "$sha" > /tmp/commit-msg
-            if ! $RUN prek run --hook-stage commit-msg \
-                --commit-msg-filename /tmp/commit-msg convco; then
-              echo "::error::Non-conventional commit subject: $(git log -1 --format='%h %s' "$sha")"
-              fail=1
-            fi
-          done
-          exit "$fail"
-
-  coverage:
-    needs: prepare
-    if: needs.prepare.outputs.should_run == 'true'
-    timeout-minutes: 30
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      pull-requests: write
-    # Runs the CLI version tests too, so it needs the same stamping as build:
-    # on a tag push git describe would otherwise report the tag, not a sha.
-    env:
-      OPENSOVD_CHANNEL: ${{ needs.prepare.outputs.channel }}
-      OPENSOVD_COMMIT_SHA: ${{ needs.prepare.outputs.sha }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/nix-setup
-        with:
-          cargo-cache: 'true'
-
-      # --opensovd-coverage sets up cargo-llvm-cov instrumentation and writes the
-      # merged report (coverage.json + HTML + Cobertura). test_rust.py runs the
-      # Rust unit/integration/doc tests (--all-features) and the e2e tests spawn
-      # the gateway, which inherits LLVM_PROFILE_FILE, so all of it is one report.
-      - name: Collect coverage (Rust + e2e)
-        run: $RUN uv run pytest tests/ --opensovd-coverage
-
-      - id: cov
-        run: |
-          PERCENT=$(jq -r '.data[0].totals.lines.percent | floor' coverage.json)
-          COLOR=$([[ $PERCENT -ge 80 ]] && echo 28A745 || ([[ $PERCENT -ge 60 ]] && echo B08800 || echo CB2431))
-          curl -s "https://img.shields.io/badge/coverage-${PERCENT}%25-${COLOR}" -o target/llvm-cov/html/badge.svg
-          bash scripts/coverage-report.sh coverage.json > coverage-comment.md
-          bash scripts/coverage-report.sh --detail coverage.json >> "$GITHUB_STEP_SUMMARY"
-
-      # Post or update a sticky PR comment, identified by the marker on line 1
-      # of the rendered body. Restricted to same-repo PRs since the token is
-      # read-only for forks.
-      - name: Comment coverage on PR
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-        run: |
-          jq -Rs '{body: .}' coverage-comment.md > comment.json
-          marker='<!-- coverage-report -->'
-          id=$(gh api --paginate "repos/${REPO}/issues/${PR}/comments" \
-            -q ".[] | select(.body | startswith(\"${marker}\")) | .id" | head -n1)
-          if [ -n "$id" ]; then
-            gh api --method PATCH "repos/${REPO}/issues/comments/${id}" --input comment.json >/dev/null
-          else
-            gh api --method POST "repos/${REPO}/issues/${PR}/comments" --input comment.json >/dev/null
-          fi
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: coverage-report
-          path: target/llvm-cov/html
+        run: mise run lint:commits "$BASE_SHA..$HEAD_SHA"
 
   pages:
     needs: [prepare, build, coverage]
     if: needs.prepare.outputs.should_run == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    permissions: {}
+    outputs:
+      artifact: github-pages-${{ github.run_attempt }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: reports-*
+          path: site
+          merge-multiple: true
+
+      # Link every report the build jobs produced, one per binary, target and stage.
+      - working-directory: site
+        run: |
+          items=
+          for stage in */*/*/; do
+            stage=${stage%/}
+            page=$(find "$stage" -name index.html | sort | head -n1)
+            [ -n "$page" ] || page=$(find "$stage" -type f | sort | head -n1)
+            if [ -n "$page" ]; then
+              items+="<li><a href=\"$page\">${stage//\// / }</a></li>"
+            fi
+          done
+          echo "<!doctype html><meta charset=\"utf-8\"><title>OpenSOVD reports</title><ul>${items}</ul>" > index.html
+
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site
+          name: github-pages-${{ github.run_attempt }}
+
+  pages-deploy:
+    needs: pages
+    runs-on: ubuntu-24.04
     permissions:
       pages: write
       id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
         with:
-          name: pytest-report
-          path: site
-
-      - uses: actions/download-artifact@v8
-        with:
-          name: coverage-report
-          path: site/coverage
-        continue-on-error: true
-
-      - run: |
-          if [ -f site/pytest-report.html ]; then
-            mv site/pytest-report.html site/index.html
-          fi
-
-      - uses: actions/configure-pages@v6
-      - uses: actions/upload-pages-artifact@v5
-        with:
-          path: site
-      - uses: actions/deploy-pages@v5
+          artifact_name: ${{ needs.pages.outputs.artifact }}
 
   docker:
     needs: [prepare, build]
@@ -345,22 +364,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image:
-          - {binary: opensovd-gateway, dockerfile: docker/Dockerfile.gateway, smoke: 'nix develop --command uv run --locked pytest tests/opensovd-gateway/cli/test_version.py --opensovd-run="docker run --rm opensovd-gateway:test"'}
-          - {binary: opensovd-mcp, dockerfile: docker/Dockerfile.mcp, smoke: 'nix develop --command uv run --locked pytest tests/opensovd-mcp/cli/test_version.py --opensovd-run="docker run --rm opensovd-mcp:test"'}
+        binary: [gateway, mcp]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
-          pattern: ${{ matrix.image.binary }}-*
-      - uses: ./.github/actions/nix-setup
-      - uses: ./.github/actions/docker-publish
+          pattern: image-opensovd-${{ matrix.binary }}-*
+      - uses: $/.github/actions/mise
+      - uses: $/.github/actions/docker-publish
         with:
-          binary: ${{ matrix.image.binary }}
-          dockerfile: ${{ matrix.image.dockerfile }}
+          binary: opensovd-${{ matrix.binary }}
+          dockerfile: docker/Dockerfile.${{ matrix.binary }}
           release-tag: ${{ needs.prepare.outputs.release }}
-          smoke-test-cmd: ${{ matrix.image.smoke }}
 
   release:
     needs: [prepare, build]
@@ -370,42 +388,48 @@ jobs:
       contents: write
       attestations: write
       id-token: write
+    env:
+      RELEASE: ${{ needs.prepare.outputs.release }}
+      CHANNEL: ${{ needs.prepare.outputs.channel }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: ./.github/actions/nix-setup
+          persist-credentials: false
+      - uses: $/.github/actions/mise
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
+          pattern: opensovd-*
 
+      # Each artifact opensovd-<binary>-<triple> holds one binary.
       - run: |
-          VERSION="${{ needs.prepare.outputs.release }}"
-          if [[ "${{ needs.prepare.outputs.channel }}" != "stable" ]]; then
-            $RUN git cliff --unreleased -o CHANGELOG.md
+          if [[ "$CHANNEL" != "stable" ]]; then
+            git cliff --unreleased -o CHANGELOG.md
           else
-            $RUN git cliff --current -o CHANGELOG.md
+            git cliff --current -o CHANGELOG.md
           fi
           mkdir -p artifacts/release
-          for binary in opensovd-gateway opensovd-mcp; do
-            for dir in artifacts/"${binary}-"*; do
-              [ -d "$dir" ] || continue
-              target=$(basename "$dir" | sed "s/${binary}-//")
-              if [[ "$target" == *windows* ]]; then
-                zip "artifacts/release/${binary}-${VERSION}-${target}.zip" "$dir/${binary}.exe"
-              else
-                chmod +x "$dir/${binary}"
-                tar -czf "artifacts/release/${binary}-${VERSION}-${target}.tar.gz" -C "$dir" "${binary}"
-              fi
-            done
+          for dir in artifacts/opensovd-*/; do
+            dir=${dir%/}
+            files=("$dir"/*)
+            file=${files[0]##*/}
+            binary=${file%.exe}
+            target=${dir#artifacts/"${binary}"-}
+            if [[ "$target" == *windows* ]]; then
+              zip "artifacts/release/${binary}-${RELEASE}-${target}.zip" "$dir/${file}"
+            else
+              chmod +x "$dir/${file}"
+              tar -czf "artifacts/release/${binary}-${RELEASE}-${target}.tar.gz" -C "$dir" "${file}"
+            fi
           done
           cd artifacts/release
           for file in *.tar.gz *.zip; do
             sha512sum "$file" > "$file.sha512"
           done
 
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         if: github.repository_owner == 'eclipse-opensovd'
         with:
           subject-path: 'artifacts/release/*'
@@ -414,26 +438,27 @@ jobs:
         if: needs.prepare.outputs.channel != 'stable'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release delete "${{ needs.prepare.outputs.release }}" --yes --cleanup-tag || true
+        run: gh release delete "$RELEASE" --yes --cleanup-tag || true
 
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ needs.prepare.outputs.release }}" \
-            --title "${{ needs.prepare.outputs.release }}" \
+          gh release create "$RELEASE" \
+            --target "$GITHUB_SHA" \
+            --title "$RELEASE" \
             --notes-file CHANGELOG.md \
             ${{ needs.prepare.outputs.channel != 'stable' && '--prerelease' || '' }} \
             artifacts/release/*
 
   gate:
-    needs: [prepare, git-lint, build, licenses, advisories, lint, coverage, pages, docker, release]
+    needs: [prepare, build, coverage, coverage-comment, licenses, advisories, lint, pages, pages-deploy, docker, release]
     if: always()
     runs-on: ubuntu-24.04
     permissions: {}
     steps:
       - run: |
-          if [[ "${{ contains(needs.*.result, 'failure') }}" == "true" ]]; then
-            echo "One or more jobs failed"
+          if [[ "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}" == "true" ]]; then
+            echo "One or more jobs failed or were cancelled"
             exit 1
           fi
           echo "All checks passed (results: ${{ join(needs.*.result, ', ') }})"

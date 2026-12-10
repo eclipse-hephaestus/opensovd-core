@@ -5,12 +5,64 @@
 
 use std::collections::HashMap;
 
-use opensovd_core::{App, Area, Component, Topology};
-use opensovd_models::data::DataCategory;
-use opensovd_providers::data::{Constant, DataProviderBuilder};
+use opensovd_core::{App, Area, Component, Fault, Topology};
+use opensovd_models::{data::DataCategory, updates::UpdateStatus};
+use opensovd_providers::{
+    data::{Constant, DataProviderBuilder},
+    faults::{BuiltFaultProvider, FaultProviderBuilder},
+};
+use serde_json::{Map, Value, json};
 
 mod bulkdata;
+mod updates;
+
 pub use bulkdata::InMemoryBulkDataProvider;
+mod log;
+pub use log::InMemoryLogProvider;
+pub use updates::{MockFeedback, MockUpdate, MockUpdateProvider};
+
+#[expect(clippy::unwrap_used)]
+fn mock_fault_provider() -> BuiltFaultProvider {
+    FaultProviderBuilder::new()
+        .fault(Fault {
+            code: "fuelPressureLow".into(),
+            scope: Some("powertrain".into()),
+            display_code: None,
+            fault_name: "Fuel rail pressure below limit".into(),
+            fault_translation_id: Some("fault.fuel-pressure-low".into()),
+            severity: Some(2),
+            status: Some(Map::from_iter([(
+                "aggregatedStatus".into(),
+                Value::from("active"),
+            )])),
+            symptom: Some("Rail pressure stays below the commanded value".into()),
+            symptom_translation_id: None,
+            tags: vec!["powertrain".into()],
+        })
+        .environment_data(json!({ "engineTemperature": 93 }))
+        .environment_data_schema(json!({
+            "type": "object",
+            "properties": { "engineTemperature": { "type": "integer" } },
+            "required": ["engineTemperature"]
+        }))
+        .fault(Fault {
+            code: "coolantSensorSignalLost".into(),
+            scope: Some("powertrain".into()),
+            display_code: None,
+            fault_name: "No signal from coolant temperature sensor".into(),
+            fault_translation_id: Some("fault.coolant-sensor-signal-lost".into()),
+            severity: Some(4),
+            status: Some(Map::from_iter([(
+                "aggregatedStatus".into(),
+                Value::from("passive"),
+            )])),
+            symptom: None,
+            symptom_translation_id: None,
+            tags: vec!["emissions".into()],
+        })
+        .build()
+        .unwrap()
+}
 
 /// Creates a mock topology with sample ECU, gateway, and app entities.
 ///
@@ -18,7 +70,7 @@ pub use bulkdata::InMemoryBulkDataProvider;
 ///
 /// Panics if constant data values cannot be serialized (should not happen with valid literals).
 #[must_use]
-#[allow(clippy::too_many_lines, clippy::unwrap_used)]
+#[expect(clippy::too_many_lines, clippy::unwrap_used)]
 pub async fn create_mock_topology() -> Topology {
     // ECU entity with sensor data and version info
     #[rustfmt::skip]
@@ -78,7 +130,8 @@ pub async fn create_mock_topology() -> Topology {
             ("manufacturer".to_string(), "ACME".to_string()),
         ]))
         .with_area_id("powertrain")
-        .with_data_provider(ecu_provider);
+        .with_data_provider(ecu_provider)
+        .with_fault_provider(mock_fault_provider());
 
     // Gateway entity with version data
     #[rustfmt::skip]
@@ -152,7 +205,8 @@ pub async fn create_mock_topology() -> Topology {
         .build()
         .unwrap();
 
-    let engine_control = App::new("engine_control", "Engine Control Application", "ecu")
+    let engine_control = App::new("engine_control", "Engine Control Application")
+        .with_component_id("ecu")
         .with_translation_id("app.engine_control.name")
         .with_tags(vec!["powertrain".to_string(), "critical".to_string()])
         .with_metadata(HashMap::from([
@@ -160,7 +214,8 @@ pub async fn create_mock_topology() -> Topology {
             ("priority".to_string(), "high".to_string()),
         ]))
         .with_area_id("powertrain")
-        .with_data_provider(engine_control_provider);
+        .with_data_provider(engine_control_provider)
+        .with_fault_provider(mock_fault_provider());
 
     // App 2: "diagnostics" - Network app with minimal metadata
     #[rustfmt::skip]
@@ -183,7 +238,8 @@ pub async fn create_mock_topology() -> Topology {
         .build()
         .unwrap();
 
-    let diagnostics = App::new("diagnostics", "Diagnostic Services", "gateway")
+    let diagnostics = App::new("diagnostics", "Diagnostic Services")
+        .with_component_id("gateway")
         .with_tags(vec!["network".to_string(), "service".to_string()])
         .with_area_id("network")
         .with_data_provider(diagnostics_provider);
@@ -209,7 +265,8 @@ pub async fn create_mock_topology() -> Topology {
         .build()
         .unwrap();
 
-    let ota_manager = App::new("ota_manager", "OTA Update Manager", "gateway")
+    let ota_manager = App::new("ota_manager", "OTA Update Manager")
+        .with_component_id("gateway")
         .with_translation_id("app.ota.name")
         .with_tags(vec!["system".to_string(), "infrastructure".to_string()])
         .with_metadata(HashMap::from([(
@@ -219,7 +276,10 @@ pub async fn create_mock_topology() -> Topology {
         .with_data_provider(ota_provider)
         .with_bulkdata_provider(
             InMemoryBulkDataProvider::default().with_permanent_entry("logs", "cannot_delete"),
-        );
+        )
+        .with_update_provider::<MockUpdate, MockFeedback, UpdateStatus>(MockUpdateProvider {
+            failing: false,
+        });
     // Note: NO with_area_id() - tests optional belongs-to
 
     // Areas
@@ -238,6 +298,10 @@ pub async fn create_mock_topology() -> Topology {
         t.add_app(ota_manager);
         t.add_area(powertrain);
         t.add_area(network);
+        // also add a second update provider to the server root that always fails
+        t.add_update_provider::<MockUpdate, MockFeedback, UpdateStatus>(MockUpdateProvider {
+            failing: true,
+        });
     }
     topology
 }

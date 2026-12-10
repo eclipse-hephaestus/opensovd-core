@@ -1,16 +1,14 @@
 # Testing
 
-pytest serves as the unified test driver, orchestrating tests across different tools:
-
-- **cargo**: Rust unit and integration tests
-- **pytest**: Python integration tests
-- **Bruno**: API conformance tests
+cargo-nextest runs the Rust unit and integration tests; pytest runs the end-to-end tests against the built binaries.
 
 Run all tests:
 
 ```bash
-uv run pytest
+mise run test
 ```
+
+Each test task writes its report per binary to `target/reports/<binary>/<triple>/<stage>/`: `unit/junit.xml`, `integration/index.html` and `coverage/`.
 
 ## Testing with pytest
 
@@ -36,67 +34,18 @@ uv run pytest tests/opensovd-gateway/ \
 
 ### Example Test
 
-The `gateway` fixture automatically builds and spawns the gateway process, waits for it to be ready, and provides an HTTP client for making requests. It tears down the process after the test completes.
+The `gateway` fixture builds and starts the gateway process and waits for it to be ready. The `client` fixture is an HTTP client for that gateway. Both are torn down after the last test of the module.
 
 ```python
 import signal
 
-def test_graceful_shutdown(gateway):
-    response = gateway.get("/version-info")
+def test_graceful_shutdown(gateway, client):
+    response = client.get("/version-info")
     assert response.status_code == 200
 
     gateway.process.send_signal(signal.SIGINT)
     # wait_for blocks until the pattern appears in stdout (times out if not found)
     gateway.wait_for("Shutdown complete")
-```
-
-## Testing with Bruno
-
-[Bruno](https://www.usebruno.com/) is used for interactive API testing and conformance testing against the SOVD specification.
-
-> **Note:** pytest invokes the Bruno CLI (`bru run`) as a subprocess when running Bruno tests. See [`tests/bruno/conftest.py`](../tests/bruno/conftest.py) for the implementation.
->
-> **Note:** Bruno tests are automatically skipped when the `bru` CLI is not installed. Install it with `npm install -g @usebruno/cli` to enable them.
-
-### Interactive API Testing
-
-1. Download and install Bruno from [usebruno.com](https://www.usebruno.com/downloads)
-2. Open Bruno and select **Open Collection**
-3. Navigate to [`tests/bruno/`](../tests/bruno/) and open the collection
-4. Select the **local** environment from [`environments/local.bru`](../tests/bruno/environments/local.bru)
-5. Run individual requests (e.g., [`version-info/`](../tests/bruno/version-info/)) or the entire collection
-
-### CLI Testing
-
-Run all tests:
-
-```bash
-cd tests/bruno
-bru run --env local
-```
-
-Run a single test:
-
-```bash
-bru run version-info/get-version-info.bru --env local
-version-info/get-version-info (200 OK) - 48 ms
-Assertions
-   ✓ res.status: eq 200
-   ✓ res.headers['content-type']: contains application/json
-   ✓ res.body.sovd_info: isDefined
-   ✓ res.body.sovd_info[0].version: eq {{sovd_version}}
-   ✓ res.body.sovd_info[0].base_uri: eq {{versioned_url}}
-
-📊 Execution Summary
-┌───────────────┬──────────────┐
-│ Metric        │    Result    │
-├───────────────┼──────────────┤
-│ Status        │    ✓ PASS    │
-├───────────────┼──────────────┤
-│ Requests      │ 1 (1 Passed) │
-├───────────────┼──────────────┤
-│ Assertions    │     5/5      │
-└───────────────┴──────────────┘
 ```
 
 ## Testing with curl
@@ -155,23 +104,34 @@ curl -s http://localhost:7690/sovd/v1/components/gateway/data/sw.version | jq
   }
 }
 
-# Read data with schema included
-curl -s http://localhost:7690/sovd/v1/components/gateway/data/sw.version?include-schema=true | jq
+# Read data with schema included (error schema omitted)
+curl -s http://localhost:7690/sovd/v1/components/gateway/data/sw.version?include-schema=true | jq 'del(.schema.properties.errors.items)'
 {
   "id": "sw.version",
   "data": {
     "value": "0.1.0-mock"
   },
   "schema": {
-    "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "title": "Value_for_String",
     "type": "object",
     "properties": {
-      "value": {
+      "id": {
         "type": "string"
-      }
+      },
+      "data": {
+        "type": "object",
+        "properties": {
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": ["value"]
+      },
+      "errors": {
+        "type": ["array", "null"]
+      },
+      "schema": true
     },
-    "required": ["value"]
+    "required": ["id", "data"]
   }
 }
 ```
@@ -192,7 +152,7 @@ for comp in $(curl -s $BASE/components | jq -r '.items[].id'); do
   echo "Component: $comp"
   for id in $(curl -s $BASE/components/$comp/data | jq -r '.items[].id'); do
     resp=$(curl -s "$BASE/components/$comp/data/${id}?include-schema=true")
-    echo "$resp" | jq '.data' | jsonschema <(echo "$resp" | jq '.schema') 2>/dev/null && echo "  ${id}: VALID"
+    echo "$resp" | jsonschema <(echo "$resp" | jq '.schema') 2>/dev/null && echo "  ${id}: VALID"
   done
 done
 ```
@@ -256,16 +216,14 @@ cargo run --example client -- --unix-socket @opensovd --url http://localhost/sov
 
 ## Testing with cargo
 
-Run Rust unit and integration tests directly:
-
-> **Note:** pytest invokes `cargo test` as a subprocess when running the full test suite. See [`tests/test_rust.py`](../tests/test_rust.py) for the implementation.
+`mise run test:unit gateway` runs the tests of every workspace crate the gateway is built from with cargo-nextest, then their doc tests with `cargo test --doc`. To run them directly:
 
 ```bash
 # Run all Rust tests
-cargo test
+cargo nextest run --workspace
 
 # Run tests for a specific crate
-cargo test -p opensovd-gateway
+cargo nextest run -p opensovd-server
 ```
 
 | Type        | Location      | Description                   |

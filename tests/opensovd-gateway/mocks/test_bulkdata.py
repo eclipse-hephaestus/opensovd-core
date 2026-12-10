@@ -10,6 +10,9 @@ single-file and category-level delete, missing-provider 404, and
 malformed-multipart rejection.
 """
 
+import jsonschema
+import pytest
+
 BULK_DATA_HOST = "ota_manager"
 BASE = f"/v1/apps/{BULK_DATA_HOST}/bulk-data"
 
@@ -81,7 +84,15 @@ def test_categories_missing_provider_returns_404(client):
     resp = client.get("/v1/components/ecu/bulk-data")
     assert resp.status_code == 404
     body = resp.json()
-    assert body.get("vendor_code") == "provider-not-available"
+    assert body.get("vendor_code") == "resource-not-found"
+
+
+@pytest.mark.parametrize("path", ["/v1/areas/powertrain/bulk-data", "/v1/vehicles/ecu/bulk-data"])
+def test_categories_outside_components_and_apps_return_404(client, path):
+    """Areas and unknown collections have no bulk data."""
+    resp = client.get(path)
+    assert resp.status_code == 404
+    assert resp.json().get("vendor_code") == "resource-not-found"
 
 
 # ---------------------------------------------------------------------------
@@ -125,20 +136,21 @@ def test_list_with_date_filter_parameters(client):
 
 
 def test_list_invalid_date_returns_400(client):
-    """An unparseable date in created-before returns 400."""
+    """An unparsable date in created-before returns 400."""
     resp = client.get(f"{BASE}/any-cat", params={"created-before": "not-a-date"})
     assert resp.status_code == 400
 
 
-def test_list_with_include_schema(client):
-    """include-schema=true returns a schema object alongside items."""
-    category = "cat-list-schema"
-    _upload(client, category, "schema.bin", b"data")
+@pytest.mark.parametrize("path", ["", "/cat-list-schema"], ids=["categories", "descriptors"])
+def test_include_schema(client, path):
+    """include-schema=true returns a schema that the response validates against."""
+    _upload(client, "cat-list-schema", "schema.bin", b"data")
 
-    resp = client.get(f"{BASE}/{category}", params={"include-schema": "true"})
+    resp = client.get(f"{BASE}{path}", params={"include-schema": "true"})
     assert resp.status_code == 200
     body = resp.json()
     assert "schema" in body, "expected schema key when include-schema=true"
+    jsonschema.validate(instance=body, schema=body["schema"], cls=jsonschema.Draft202012Validator)
 
 
 # ---------------------------------------------------------------------------

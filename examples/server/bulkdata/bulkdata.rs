@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Contributors to the Eclipse Foundation
 // SPDX-License-Identifier: Apache-2.0
 
-#![allow(clippy::expect_used)]
-
 //! Bulk-data example backed by a temporary filesystem directory.
 //!
 //! Starts a server on port 7690 with a single app-scoped bulk-data provider at
@@ -17,7 +15,6 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
 use futures::{Stream, StreamExt, stream};
 use opensovd_core::{
     App, BulkData, BulkDataError, BulkDataMetadata, BulkDataProvider, CategoryFilter, CategoryInfo,
@@ -39,7 +36,7 @@ struct TempFsBulkDataProvider {
 }
 
 impl TempFsBulkDataProvider {
-    fn validate_segment(kind: &str, value: &str) -> std::result::Result<(), BulkDataError> {
+    fn validate_segment(kind: &str, value: &str) -> Result<(), BulkDataError> {
         if value.is_empty()
             || value == "."
             || value == ".."
@@ -53,24 +50,17 @@ impl TempFsBulkDataProvider {
         Ok(())
     }
 
-    fn category_path(&self, category_id: &str) -> std::result::Result<PathBuf, BulkDataError> {
+    fn category_path(&self, category_id: &str) -> Result<PathBuf, BulkDataError> {
         Self::validate_segment("category", category_id)?;
         Ok(self.root.path().join(category_id))
     }
 
-    fn data_path(
-        &self,
-        category_id: &str,
-        data_id: &str,
-    ) -> std::result::Result<PathBuf, BulkDataError> {
+    fn data_path(&self, category_id: &str, data_id: &str) -> Result<PathBuf, BulkDataError> {
         Self::validate_segment("data id", data_id)?;
         Ok(self.category_path(category_id)?.join(data_id))
     }
 
-    async fn ensure_category_dir(
-        &self,
-        category_id: &str,
-    ) -> std::result::Result<PathBuf, BulkDataError> {
+    async fn ensure_category_dir(&self, category_id: &str) -> Result<PathBuf, BulkDataError> {
         let category_path = self.category_path(category_id)?;
         tokio::fs::create_dir_all(&category_path)
             .await
@@ -107,7 +97,7 @@ impl TempFsBulkDataProvider {
     async fn file_metadata(
         &self,
         entry: &tokio::fs::DirEntry,
-    ) -> std::result::Result<Option<BulkDataMetadata>, BulkDataError> {
+    ) -> Result<Option<BulkDataMetadata>, BulkDataError> {
         let file_type = entry
             .file_type()
             .await
@@ -122,8 +112,8 @@ impl TempFsBulkDataProvider {
             .await
             .map_err(|error| BulkDataError::Internal(error.to_string()))?;
 
-        let creation_date = stats.created().ok().map(Into::<DateTime<Utc>>::into);
-        let last_modified = stats.modified().ok().map(Into::<DateTime<Utc>>::into);
+        let creation_date = stats.created().ok().and_then(|time| time.try_into().ok());
+        let last_modified = stats.modified().ok().and_then(|time| time.try_into().ok());
 
         Ok(Some(BulkDataMetadata {
             id: data_id.clone(),
@@ -142,7 +132,7 @@ impl TempFsBulkDataProvider {
 
 #[async_trait]
 impl BulkDataProvider for TempFsBulkDataProvider {
-    async fn categories(&self) -> std::result::Result<Vec<CategoryInfo>, BulkDataError> {
+    async fn bulk_categories(&self) -> Result<Vec<CategoryInfo>, BulkDataError> {
         let mut entries = tokio::fs::read_dir(self.root.path())
             .await
             .map_err(|error| BulkDataError::Internal(error.to_string()))?;
@@ -169,11 +159,11 @@ impl BulkDataProvider for TempFsBulkDataProvider {
         Ok(categories)
     }
 
-    async fn list(
+    async fn bulk_list(
         &self,
         category_id: &str,
         filter: CategoryFilter,
-    ) -> std::result::Result<Vec<BulkDataMetadata>, BulkDataError> {
+    ) -> Result<Vec<BulkDataMetadata>, BulkDataError> {
         let category_path = self.category_path(category_id)?;
         let mut entries = match tokio::fs::read_dir(&category_path).await {
             Ok(entries) => entries,
@@ -198,11 +188,11 @@ impl BulkDataProvider for TempFsBulkDataProvider {
         Ok(items)
     }
 
-    async fn download(
+    async fn bulk_download(
         &self,
         category_id: &str,
         data_id: &str,
-    ) -> std::result::Result<BulkData, BulkDataError> {
+    ) -> Result<BulkData, BulkDataError> {
         let path = self.data_path(category_id, data_id)?;
         let file = tokio::fs::File::open(&path).await.map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
@@ -231,14 +221,14 @@ impl BulkDataProvider for TempFsBulkDataProvider {
         })
     }
 
-    async fn upload(
+    async fn bulk_upload(
         &self,
         category_id: &str,
         data_id: &str,
         _size: u64,
-        data: &mut (dyn Stream<Item = std::result::Result<Bytes, BulkDataError>> + Send + Unpin),
+        data: &mut (dyn Stream<Item = Result<Bytes, BulkDataError>> + Send + Unpin),
         _signature: Option<&String>,
-    ) -> std::result::Result<(), BulkDataError> {
+    ) -> Result<(), BulkDataError> {
         let _category_path = self.ensure_category_dir(category_id).await?;
         let path = self.data_path(category_id, data_id)?;
         let temp_path = self.data_path(category_id, &format!("{data_id}.tmp"))?;
@@ -263,11 +253,7 @@ impl BulkDataProvider for TempFsBulkDataProvider {
         Ok(())
     }
 
-    async fn delete(
-        &self,
-        category_id: &str,
-        data_id: &str,
-    ) -> std::result::Result<(), BulkDataError> {
+    async fn bulk_delete(&self, category_id: &str, data_id: &str) -> Result<(), BulkDataError> {
         let path = self.data_path(category_id, data_id)?;
         tokio::fs::remove_file(&path).await.map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
@@ -281,15 +267,18 @@ impl BulkDataProvider for TempFsBulkDataProvider {
         Ok(())
     }
 
-    async fn delete_category(
+    async fn bulk_delete_category(
         &self,
         category_id: &str,
     ) -> Result<Vec<DeletedBulkDataItem>, BulkDataError> {
         let category_path = self.category_path(category_id)?;
         let mut items = Vec::new();
         let mut no_errors = true;
-        for data in self.list(category_id, CategoryFilter::default()).await? {
-            let error = self.delete(category_id, &data.id).await.err();
+        for data in self
+            .bulk_list(category_id, CategoryFilter::default())
+            .await?
+        {
+            let error = self.bulk_delete(category_id, &data.id).await.err();
             if error.is_some() {
                 no_errors = false;
             }
@@ -319,7 +308,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let provider = TempFsBulkDataProvider { root };
 
     let component = Component::new(COMPONENT_ID, "Bulkdata Host");
-    let app = App::new(APP_ID, "Filesystem Bulkdata Example", COMPONENT_ID)
+    let app = App::new(APP_ID, "Filesystem Bulkdata Example")
+        .with_component_id(COMPONENT_ID)
         .with_bulkdata_provider(provider);
 
     let topology = Topology::new();
@@ -334,7 +324,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .base_uri("http://127.0.0.1:7690/sovd")?
         .listener(listener)
         .topology(topology)
-        .layer(libcli::trace::trace_layer())
+        .layer(opensovd_extra::trace::server_layer())
         .build()?;
 
     tracing::info!(

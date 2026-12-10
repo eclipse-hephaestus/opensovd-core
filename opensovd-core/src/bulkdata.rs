@@ -5,8 +5,8 @@
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
 use futures_core::Stream;
+use jiff::Timestamp;
 
 use crate::CategoryInfo;
 
@@ -24,8 +24,8 @@ pub enum BulkDataError {
 
 #[derive(Debug, Default)]
 pub struct CategoryFilter {
-    pub created_before: Option<DateTime<Utc>>,
-    pub created_after: Option<DateTime<Utc>>,
+    pub created_before: Option<Timestamp>,
+    pub created_after: Option<Timestamp>,
     pub tags: Option<Vec<String>>,
 }
 
@@ -36,8 +36,8 @@ pub struct BulkDataMetadata {
     pub name: Option<String>,
     pub translation_id: Option<String>,
     pub size: Option<u64>,
-    pub creation_date: Option<DateTime<Utc>>,
-    pub last_modified: Option<DateTime<Utc>>,
+    pub creation_date: Option<Timestamp>,
+    pub last_modified: Option<Timestamp>,
     pub hash: Option<String>,
     pub hash_algorithm: Option<String>,
     pub tags: Option<Vec<String>>,
@@ -59,17 +59,17 @@ pub struct DeletedBulkDataItem {
 
 #[async_trait]
 pub trait BulkDataProvider: Send + Sync + std::fmt::Debug + 'static {
-    async fn categories(&self) -> Result<Vec<CategoryInfo>>;
+    async fn bulk_categories(&self) -> Result<Vec<CategoryInfo>>;
 
-    async fn list(
+    async fn bulk_list(
         &self,
         category_id: &str,
         filter: CategoryFilter,
     ) -> Result<Vec<BulkDataMetadata>>;
 
-    async fn download(&self, category_id: &str, data_id: &str) -> Result<BulkData>;
+    async fn bulk_download(&self, category_id: &str, data_id: &str) -> Result<BulkData>;
 
-    async fn upload(
+    async fn bulk_upload(
         &self,
         category_id: &str,
         data_id: &str,
@@ -78,7 +78,7 @@ pub trait BulkDataProvider: Send + Sync + std::fmt::Debug + 'static {
         signature: Option<&String>,
     ) -> Result<()>;
 
-    async fn delete(&self, category_id: &str, data_id: &str) -> Result<()>;
+    async fn bulk_delete(&self, category_id: &str, data_id: &str) -> Result<()>;
 
-    async fn delete_category(&self, category_id: &str) -> Result<Vec<DeletedBulkDataItem>>;
+    async fn bulk_delete_category(&self, category_id: &str) -> Result<Vec<DeletedBulkDataItem>>;
 }

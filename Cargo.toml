@@ -3,7 +3,7 @@
 
 [workspace]
 members = ["benches", "examples/client", "examples/server", "opensovd-mocks", "opensovd-client", "opensovd-core", "opensovd-extra", "opensovd-models", "opensovd-providers", "opensovd-server", "opensovd-cli/lib", "opensovd-cli/build", "opensovd-cli/gateway", "opensovd-cli/mcp"]
-resolver = "2"
+resolver = "3"
 
 [workspace.package]
 version = "0.1.1"
@@ -21,7 +21,7 @@ opensovd-extra = { path = "opensovd-extra" }
 opensovd-models = { path = "opensovd-models" }
 opensovd-providers = { path = "opensovd-providers" }
 opensovd-client = { path = "opensovd-client" }
-opensovd-server = { path = "opensovd-server" }
+opensovd-server = { path = "opensovd-server", default-features = false }
 opensovd-mocks = { path = "opensovd-mocks" }
 libcli = { path = "opensovd-cli/lib" }
 libcli-build = { path = "opensovd-cli/build" }
@@ -31,31 +31,35 @@ async-trait = { version = "0.1", default-features = false }
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 axum = { version = "0.8", default-features = false }
 axum-extra = { version = "0.12", default-features = false }
-dashmap = { version = "6", default-features = false }
 bytes = { version = "1", default-features = false }
-chrono = { version = "0.4", default-features = false }
 clap = { version = "4", default-features = false }
 criterion = { version = "0.8", default-features = false }
 futures = { version = "0.3", default-features = false }
-futures-core = { version = "0.3", default-features = false }
+futures-core = { version = "0.3", default-features = false, features = ["alloc"] }
 indexmap = { version = "2", default-features = false, features = ["std"] }
-jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+jiff = { version = "0.2", default-features = false, features = ["std"] }
+jsonschema = { version = "0.64", default-features = false }
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 http = { version = "1", default-features = false, features = ["std"] }
 http-body = { version = "1", default-features = false }
 http-body-util = { version = "0.1", default-features = false }
 hyper = { version = "1", default-features = false }
 hyper-util = { version = "0.1", default-features = false }
 libc = { version = "0.2", default-features = false }
+mdns-sd = { version = "0.22", default-features = false }
+if-addrs = { version = "0.15", default-features = false }
+socket2 = { version = "0.6", default-features = false }
+rstest = { version = "0.29", default-features = false }
+rustix = { version = "1", default-features = false }
 percent-encoding = { version = "2", default-features = false }
-pin-project = { version = "1", default-features = false }
-regorus = { version = "0.11", default-features = false, features = ["arc", "glob"] }
+regorus = { version = "0.15", default-features = false, features = ["arc", "cache", "glob"] }
 schemars = { version = "1", default-features = false }
-sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 sd-notify = { version = "0.5", default-features = false }
 serde = { version = "1", default-features = false }
 serde_json = { version = "1", default-features = false }
+serde_path_to_error = { version = "0.1", default-features = false }
 thiserror = { version = "2", default-features = false }
-time = { version = "0.3", default-features = false }
 tempfile = { version = "3", default-features = false }
 tokio = { version = "1", default-features = false }
 tower = { version = "0.5", default-features = false }
@@ -65,24 +69,26 @@ tracing = { version = "0.1", default-features = false }
 tracing-subscriber = { version = "0.3", default-features = false }
 mock-http-connector = { version = "0.5", default-features = false }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
-rand = { version = "0.10.1", default-features = false }
 rmcp = { version = "3.0.0" }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "tls12"] }
-rustls-pki-types = { version = "1", default-features = false, features = ["std"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio-rustls = { version = "0.26", default-features = false }
 uuid = { version = "1" }
 
 [workspace.lints.rust]
 unused = { level = "deny", priority = -1 }
+redundant_imports = "deny"
+unused_qualifications = "deny"
 unsafe_code = "deny"
 dead_code = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage,coverage_nightly)'] }
 rust_2024_compatibility = { level = "warn", priority = -1 }
 
 [workspace.lints.clippy]
 pedantic = { level = "deny", priority = -1 }
 cargo = { level = "deny", priority = -1 }
 multiple_crate_versions = "allow"
+allow_attributes = "deny"
+result_large_err = "deny"
 clone_on_ref_ptr = "deny"
 expect_used = "deny"
 indexing_slicing = "deny"
@@ -91,6 +97,7 @@ unwrap_used = "deny"
 arithmetic_side_effects = "deny"
 separated_literal_suffix = "deny"
 doc_markdown = "allow"
+disallowed_types = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
 unwrap_in_result = "deny"

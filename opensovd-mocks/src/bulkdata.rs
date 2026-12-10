@@ -25,7 +25,7 @@ pub struct InMemoryBulkDataProvider {
     permanent: Arc<RwLock<HashSet<(String, String)>>>,
 }
 
-#[allow(clippy::unwrap_used)]
+#[expect(clippy::unwrap_used)]
 impl InMemoryBulkDataProvider {
     /// Adds an entry that is always present and can never be deleted.
     ///
@@ -56,9 +56,9 @@ impl InMemoryBulkDataProvider {
 }
 
 #[async_trait]
-#[allow(clippy::unwrap_used)]
+#[expect(clippy::unwrap_used)]
 impl BulkDataProvider for InMemoryBulkDataProvider {
-    async fn categories(&self) -> Result<Vec<CategoryInfo>, BulkDataError> {
+    async fn bulk_categories(&self) -> Result<Vec<CategoryInfo>, BulkDataError> {
         let store = self.store.read().unwrap();
         let mut cats: Vec<CategoryInfo> = store
             .keys()
@@ -71,42 +71,43 @@ impl BulkDataProvider for InMemoryBulkDataProvider {
         Ok(cats)
     }
 
-    async fn list(
+    async fn bulk_list(
         &self,
         category_id: &str,
         filter: CategoryFilter,
     ) -> Result<Vec<BulkDataMetadata>, BulkDataError> {
         let store = self.store.read().unwrap();
-        let items = store
-            .get(category_id)
-            .map(|entries| {
-                let mut v: Vec<BulkDataMetadata> = entries
-                    .iter()
-                    .filter(|_| {
-                        // Tags filtering: skip item if filter requests non-empty tags
-                        filter.tags.as_ref().is_none_or(Vec::is_empty)
-                    })
-                    .map(|(id, data)| BulkDataMetadata {
-                        id: id.clone(),
-                        mimetype: "application/octet-stream".into(),
-                        name: Some(id.clone()),
-                        translation_id: None,
-                        size: Some(data.len() as u64),
-                        creation_date: None,
-                        last_modified: None,
-                        hash: None,
-                        hash_algorithm: None,
-                        tags: None,
-                    })
-                    .collect();
-                v.sort_by(|a, b| a.id.cmp(&b.id));
-                v
-            })
-            .unwrap_or_default();
+        let items = store.get(category_id).map_or_default(|entries| {
+            let mut v: Vec<BulkDataMetadata> = entries
+                .iter()
+                .filter(|_| {
+                    // Tags filtering: skip item if filter requests non-empty tags
+                    filter.tags.as_ref().is_none_or(Vec::is_empty)
+                })
+                .map(|(id, data)| BulkDataMetadata {
+                    id: id.clone(),
+                    mimetype: "application/octet-stream".into(),
+                    name: Some(id.clone()),
+                    translation_id: None,
+                    size: Some(data.len() as u64),
+                    creation_date: None,
+                    last_modified: None,
+                    hash: None,
+                    hash_algorithm: None,
+                    tags: None,
+                })
+                .collect();
+            v.sort_by(|a, b| a.id.cmp(&b.id));
+            v
+        });
         Ok(items)
     }
 
-    async fn download(&self, category_id: &str, data_id: &str) -> Result<BulkData, BulkDataError> {
+    async fn bulk_download(
+        &self,
+        category_id: &str,
+        data_id: &str,
+    ) -> Result<BulkData, BulkDataError> {
         let data = self
             .store
             .read()
@@ -124,7 +125,7 @@ impl BulkDataProvider for InMemoryBulkDataProvider {
         })
     }
 
-    async fn upload(
+    async fn bulk_upload(
         &self,
         category_id: &str,
         data_id: &str,
@@ -145,7 +146,7 @@ impl BulkDataProvider for InMemoryBulkDataProvider {
         Ok(())
     }
 
-    async fn delete(&self, category_id: &str, data_id: &str) -> Result<(), BulkDataError> {
+    async fn bulk_delete(&self, category_id: &str, data_id: &str) -> Result<(), BulkDataError> {
         if self.is_permanent(category_id, data_id) {
             return Err(BulkDataError::DeletionFailed(format!(
                 "entry is protected: {category_id}/{data_id}"
@@ -161,7 +162,7 @@ impl BulkDataProvider for InMemoryBulkDataProvider {
             .map(|_| ())
     }
 
-    async fn delete_category(
+    async fn bulk_delete_category(
         &self,
         category_id: &str,
     ) -> Result<Vec<DeletedBulkDataItem>, BulkDataError> {
